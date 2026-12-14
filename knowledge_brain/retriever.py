@@ -1,12 +1,11 @@
 """Knowledge Brain Retrieval Module.
 
-Provides local, offline lexical search (Okapi BM25) over ingested documentation
-records. Enables finding relevant articles for user queries without calling any
-external embedding services or paid LLM APIs.
-
-NOTE: This is the second component of Task 1 (Knowledge Brain). It provides
-transparent keyword-based retrieval. Semantic vector embeddings (e.g. ChromaDB)
-and Claude-powered response generation will be integrated in subsequent steps.
+Provides hybrid retrieval combining:
+1. Okapi BM25 lexical search over structure-preserving article chunks, and
+2. Persistent dense semantic vector retrieval via SQLiteVectorStore
+   (cosine similarity over local or configured semantic embeddings),
+fused via Reciprocal Rank Fusion (RRF) and normalized hybrid scoring with strict
+relevance gating to prevent unrelated citations.
 """
 
 from __future__ import annotations
@@ -22,18 +21,16 @@ import re
 import sys
 from typing import Any, Dict, List, Optional, Sequence, Set, Union
 
+from knowledge_brain.chunking import chunk_article
+from knowledge_brain.embeddings import SQLiteVectorStore, create_embedder
 from knowledge_brain.ingestion import ArticleRecord
 
-# Module logger
 logger = logging.getLogger(__name__)
 
-# Default path to sample articles relative to project root
 DEFAULT_SAMPLE_DATA_PATH = Path("knowledge_brain") / "data" / "sample_articles.json"
 
-# Tokenizer pattern matching alphanumeric words of length >= 2
 WORD_REGEX = re.compile(r"\b[a-zA-Z0-9_\-\.]{2,}\b")
 
-# Standard English stopwords to filter out low-information words
 DEFAULT_STOPWORDS: Set[str] = {
     "a", "about", "above", "after", "again", "against", "all", "am", "an", "and",
     "any", "are", "aren't", "as", "at", "be", "because", "been", "before", "being",
@@ -52,28 +49,22 @@ DEFAULT_STOPWORDS: Set[str] = {
     "with", "won't", "would", "wouldn't", "you", "your", "yours", "yourself",
 }
 
-# Broad terms that describe a help collection rather than a product capability.
-# Keeping them out of the retrieval query prevents a meta-question such as
-# "what information is available in the knowledge base" from matching every
-# documentation page that mentions help or information.
 GENERIC_QUERY_TERMS: Set[str] = {
-    "answer", "answers", "available", "base", "documentation", "guide",
-    "help", "information", "knowledge", "know", "learn", "resource",
-    "resources", "support",
+    "answer", "answers", "available", "base", "brilliant", "directories",
+    "documentation", "guide", "help", "include", "information", "knowledge",
+    "know", "learn", "platform", "resource", "resources", "support",
+}
+
+HIGH_SPECIFICITY_TERMS: Set[str] = {
+    "api", "ceo", "cpanel", "crm", "csv", "dns", "guarantee", "hubspot",
+    "integration", "oauth", "plain", "price", "pricing", "refund", "salesforce",
+    "sms", "sso", "sync",
 }
 
 
 @dataclass
 class SearchResult:
-    """Structured representation of a search match.
-
-    Attributes:
-        title: Title of the matched documentation article.
-        url: Canonical URL of the documentation article for citations.
-        snippet: Excerpt from the article text highlighting relevant query context.
-        score: Lexical relevance score (higher indicates greater relevance).
-        article: Optional reference to the underlying ArticleRecord.
-    """
+    """Structured representation of a hybrid/chunk search match."""
 
     title: str
     url: str
@@ -83,6 +74,13 @@ class SearchResult:
     visual_evidence: List[Dict[str, str]] = field(default_factory=list)
     matched_terms: List[str] = field(default_factory=list)
     query_coverage: float = 0.0
+    bm25_score: float = 0.0
+    vector_score: float = 0.0
+    hybrid_score: float = 0.0
+    retrieval_mode: str = "hybrid"
+    chunk_id: str = ""
+    chunk_index: int = 0
+    heading: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert search result to a standard dictionary."""
@@ -91,6 +89,13 @@ class SearchResult:
             "url": self.url,
             "snippet": self.snippet,
             "score": round(self.score, 4),
+            "bm25_score": round(self.bm25_score, 4),
+            "vector_score": round(self.vector_score, 4),
+            "hybrid_score": round(self.hybrid_score, 4),
+            "retrieval_mode": self.retrieval_mode,
+            "chunk_id": self.chunk_id,
+            "chunk_index": self.chunk_index,
+            "heading": self.heading,
             "visual_evidence": self.visual_evidence,
             "matched_terms": self.matched_terms,
             "query_coverage": round(self.query_coverage, 4),
@@ -98,49 +103,24 @@ class SearchResult:
 
 
 def tokenize(text: str, remove_stopwords: bool = True) -> List[str]:
-    """Extract normalized lowercase tokens from text.
-
-    Args:
-        text: Source text string to tokenize.
-        remove_stopwords: If True, filters out standard low-information words.
-
-    Returns:
-        List of lowercase token strings.
-    """
+    """Extract normalized lowercase tokens from text."""
     if not text:
         return []
 
     tokens = [t.lower() for t in WORD_REGEX.findall(text)]
     if remove_stopwords:
         filtered = [t for t in tokens if t not in DEFAULT_STOPWORDS]
-        # If all tokens were filtered out (e.g. query was entirely stopwords like "how to"),
-        # fall back to preserving all tokens so search doesn't fail silently.
         return filtered if filtered else tokens
     return tokens
 
 
 def query_terms(text: str) -> List[str]:
-    """Return product-specific terms suitable for relevance matching.
-
-    Generic collection words are deliberately excluded. If a user supplies
-    only generic words, the retriever abstains rather than selecting an
-    arbitrary documentation page.
-    """
+    """Return product-specific terms suitable for relevance matching."""
     return [term for term in tokenize(text, remove_stopwords=True) if term not in GENERIC_QUERY_TERMS]
 
 
 def load_articles_from_json(file_path: Union[str, Path]) -> List[ArticleRecord]:
-    """Safely load article records from a JSON file.
-
-    Handles non-existent files, empty files, or corrupted data gracefully
-    without raising fatal errors.
-
-    Args:
-        file_path: Path to the JSON articles file.
-
-    Returns:
-        List of ArticleRecord instances. Returns empty list if file is missing or invalid.
-    """
+    """Safely load article records from a JSON file."""
     path = Path(file_path)
     if not path.is_file():
         logger.warning("Articles file not found: %s", path.resolve())
@@ -160,7 +140,6 @@ def load_articles_from_json(file_path: Union[str, Path]) -> List[ArticleRecord]:
     records: List[ArticleRecord] = []
     for item in raw_data:
         if isinstance(item, dict):
-            # Extract standard fields with sensible defaults
             rec = ArticleRecord(
                 url=str(item.get("url", "")),
                 title=str(item.get("title", "")),
@@ -180,28 +159,14 @@ def extract_relevant_snippet(
     query_tokens: Set[str],
     max_chars: int = 240,
 ) -> str:
-    """Extract a concise, context-aware text snippet around matching query tokens.
-
-    Normalizes whitespace across broken lines, splits into sentences, ranks
-    each sentence by query term density, and returns a cohesive context window.
-
-    Args:
-        text: Full article body text.
-        query_tokens: Set of normalized query tokens.
-        max_chars: Maximum character length for the snippet.
-
-    Returns:
-        A cleaned, single-line text snippet with ellipses if truncated.
-    """
+    """Extract a concise, context-aware text snippet around matching query tokens."""
     if not text:
         return ""
 
-    # Normalize fragmented lines and irregular whitespace into continuous text
     normalized_text = re.sub(r"\s+", " ", text).strip()
     if not normalized_text:
         return ""
 
-    # Split into candidate sentences
     sentences = [
         s.strip()
         for s in re.split(r"(?<=[.!?])\s+", normalized_text)
@@ -223,7 +188,6 @@ def extract_relevant_snippet(
         if not overlap:
             continue
 
-        # Score based on distinct matches and density
         score = (len(overlap) * 3.0) + (len(overlap) / (len(cand_tokens) + 1.0))
         if score > best_score:
             best_score = score
@@ -231,7 +195,6 @@ def extract_relevant_snippet(
 
     chosen = sentences[best_idx]
     if len(chosen) <= max_chars:
-        # If chosen sentence is relatively short, append next sentence(s) to provide context
         curr = chosen
         for next_idx in range(best_idx + 1, len(sentences)):
             nxt = sentences[next_idx]
@@ -244,7 +207,6 @@ def extract_relevant_snippet(
                 break
         return curr
 
-    # If the single matched sentence exceeds max_chars, window around first match
     lower_chosen = chosen.lower()
     first_match_pos = len(chosen)
     for token in query_tokens:
@@ -274,32 +236,23 @@ def collect_visual_evidence(article: ArticleRecord, query_tokens: Set[str]) -> L
         description_tokens = set(tokenize(description, remove_stopwords=False))
         if query_tokens and not description_tokens.intersection(query_tokens):
             continue
+        provenance = (
+            "vision_description"
+            if image.get("vision_description")
+            else str(image.get("provenance") or "source_alt_text")
+        )
         items.append(
             {
                 "url": str(image.get("url", "")),
                 "description": description,
-                "source": "vision_description" if image.get("vision_description") else "source_alt_text",
+                "source": provenance,
             }
         )
     return items
 
 
 class KnowledgeRetriever:
-    """Offline Lexical Search Engine for Documentation Articles.
-
-    Implements Okapi BM25 scoring with title boosting and snippet extraction.
-    Requires no paid APIs, no external embedding services, and runs purely offline
-    using Python standard library constructs.
-
-    Okapi BM25 Formula:
-        Score(D, Q) = sum_{q in Q} IDF(q) * [ (f(q, D) * (k1 + 1)) / (f(q, D) + k1 * (1 - b + b * (|D| / avgdl))) ]
-
-    Where:
-        - f(q, D) is the term frequency of q in D (with title matches boosted).
-        - IDF(q) = ln( (N - n(q) + 0.5) / (n(q) + 0.5) + 1 ) [Lucene BM25 formulation].
-        - k1 calibrates term frequency saturation (default 1.5).
-        - b calibrates document length normalization (default 0.75).
-    """
+    """Hybrid Lexical (BM25) + Persistent Semantic Vector Retriever over article chunks."""
 
     def __init__(
         self,
@@ -308,37 +261,69 @@ class KnowledgeRetriever:
         k1: float = 1.5,
         b: float = 0.75,
         title_boost: float = 2.5,
+        vector_db_path: Optional[Union[str, Path]] = None,
+        embedding_backend: Optional[str] = None,
+        search_mode: str = "hybrid",
+        chunk_max_chars: int = 1_600,
+        chunk_overlap_chars: int = 180,
     ) -> None:
-        """Initialize the retriever with either an in-memory collection or a file path.
-
-        Args:
-            articles: In-memory sequence of ArticleRecord instances or article dicts.
-            articles_path: Path to a JSON file containing saved articles.
-            k1: BM25 term frequency saturation parameter.
-            b: BM25 document length normalization parameter.
-            title_boost: Multiplier applied to terms found in article titles.
-        """
         self.k1 = k1
         self.b = b
         self.title_boost = title_boost
+        self.search_mode = search_mode if search_mode in ("hybrid", "bm25", "vector") else "hybrid"
+        self.chunk_max_chars = chunk_max_chars
+        self.chunk_overlap_chars = chunk_overlap_chars
 
         self.articles: List[ArticleRecord] = []
+        self.chunks: List[ArticleRecord] = []
+        self._article_by_url: Dict[str, ArticleRecord] = {}
         self._doc_lengths: List[float] = []
         self._doc_term_freqs: List[Counter] = []
         self._doc_freqs: Counter = Counter()
         self._avg_doc_length: float = 0.0
+        self._chunk_idx_by_id: Dict[str, int] = {}
+
+        resolved_path: Optional[Path] = None
+        if articles is not None:
+            resolved_vector_db = vector_db_path
+        elif articles_path is not None:
+            resolved_path = Path(articles_path)
+            resolved_vector_db = vector_db_path or self._default_vector_db_for(resolved_path)
+        else:
+            full_data_path = Path("knowledge_brain") / "data" / "full_articles.json"
+            if full_data_path.is_file():
+                resolved_path = full_data_path
+            elif DEFAULT_SAMPLE_DATA_PATH.is_file():
+                resolved_path = DEFAULT_SAMPLE_DATA_PATH
+            resolved_vector_db = vector_db_path or (
+                self._default_vector_db_for(resolved_path) if resolved_path else None
+            )
+
+        self.vector_store = SQLiteVectorStore(
+            db_path=resolved_vector_db,
+            embedder=create_embedder(embedding_backend),
+        )
 
         if articles is not None:
             self._load_records(articles)
-        elif articles_path is not None:
-            self.load_from_file(articles_path)
-        elif DEFAULT_SAMPLE_DATA_PATH.is_file():
-            self.load_from_file(DEFAULT_SAMPLE_DATA_PATH)
+        elif resolved_path is not None:
+            self.load_from_file(resolved_path)
         else:
             logger.info("Retriever initialized with 0 articles (no articles or file provided).")
 
+    @staticmethod
+    def _default_vector_db_for(corpus_path: Path) -> Path:
+        return corpus_path.with_name(f"{corpus_path.stem}_vectors.sqlite3")
+
+    @property
+    def embedding_backend(self) -> str:
+        return self.vector_store.backend_name
+
+    @property
+    def vectors_persisted(self) -> bool:
+        return self.vector_store.is_persistent
+
     def _load_records(self, items: Sequence[Union[ArticleRecord, Dict[str, Any]]]) -> None:
-        """Normalize and index a sequence of records."""
         normalized: List[ArticleRecord] = []
         for item in items:
             if isinstance(item, ArticleRecord):
@@ -359,63 +344,75 @@ class KnowledgeRetriever:
         self._build_index()
 
     def load_from_file(self, file_path: Union[str, Path]) -> None:
-        """Load and index article records from a JSON file.
-
-        Args:
-            file_path: Path to the JSON articles file.
-        """
         records = load_articles_from_json(file_path)
         self.articles = records
         self._build_index()
 
     def _build_index(self) -> None:
-        """Construct the BM25 inverted index from the current articles collection."""
+        """Chunk articles and build both the BM25 index and persistent semantic vector store."""
+        self.chunks = []
+        self._article_by_url = {}
         self._doc_lengths.clear()
         self._doc_term_freqs.clear()
         self._doc_freqs.clear()
+        self._chunk_idx_by_id.clear()
+
+        for article in self.articles:
+            if article.url:
+                self._article_by_url[article.url] = article
+            article_chunks = chunk_article(
+                article,
+                max_chars=self.chunk_max_chars,
+                overlap_chars=self.chunk_overlap_chars,
+            )
+            self.chunks.extend(article_chunks)
 
         total_length = 0.0
-        for article in self.articles:
-            title_tokens = tokenize(article.title, remove_stopwords=True)
+        for idx, chunk in enumerate(self.chunks):
+            chunk_id = str(chunk.metadata.get("chunk_id") or f"{chunk.url}#chunk-{idx}")
+            self._chunk_idx_by_id[chunk_id] = idx
+
+            title_tokens = tokenize(chunk.title, remove_stopwords=True)
+            heading_text = str(chunk.metadata.get("heading", ""))
             image_text = " ".join(
                 str(image.get("description", ""))
-                for image in article.metadata.get("images", [])
+                for image in chunk.metadata.get("images", [])
                 if isinstance(image, dict)
             )
-            body_tokens = tokenize(f"{article.text} {image_text}", remove_stopwords=True)
+            body_tokens = tokenize(f"{heading_text} {chunk.text} {image_text}", remove_stopwords=True)
 
-            # Compute effective document length with title boosting
             effective_len = len(body_tokens) + (len(title_tokens) * self.title_boost)
             self._doc_lengths.append(effective_len)
             total_length += effective_len
 
-            # Aggregate weighted term frequencies
             tf: Counter = Counter(body_tokens)
             for t_token in title_tokens:
                 tf[t_token] += self.title_boost
             self._doc_term_freqs.append(tf)
 
-            # Update document frequency for each unique term
             unique_terms = set(body_tokens).union(title_tokens)
             for term in unique_terms:
                 self._doc_freqs[term] += 1
 
-        doc_count = len(self.articles)
-        self._avg_doc_length = (total_length / doc_count) if doc_count > 0 else 0.0
+        chunk_count = len(self.chunks)
+        self._avg_doc_length = (total_length / chunk_count) if chunk_count > 0 else 0.0
+
+        if self.chunks:
+            self.vector_store.sync_chunks(self.chunks)
+        else:
+            self.vector_store.sync_chunks([])
+
         logger.debug(
-            "Built BM25 index over %d documents (avg_len=%.1f, vocab_size=%d)",
-            doc_count,
+            "Built hybrid index over %d articles (%d chunks, avg_len=%.1f, vector_backend=%s)",
+            len(self.articles),
+            chunk_count,
             self._avg_doc_length,
-            len(self._doc_freqs),
+            self.embedding_backend,
         )
 
     def _compute_idf(self, term: str) -> float:
-        """Compute Lucene-style non-negative BM25 Inverse Document Frequency (IDF).
-
-        Formula: ln( (N - n + 0.5) / (n + 0.5) + 1 )
-        """
         n = self._doc_freqs.get(term, 0)
-        n_docs = len(self.articles)
+        n_docs = len(self.chunks)
         if n == 0 or n_docs == 0:
             return 0.0
         return math.log(((n_docs - n + 0.5) / (n + 0.5)) + 1.0)
@@ -425,78 +422,162 @@ class KnowledgeRetriever:
         query: str,
         top_k: int = 3,
         min_score: float = 0.0,
+        mode: Optional[str] = None,
     ) -> List[SearchResult]:
-        """Search the indexed articles for relevant matches.
-
-        Args:
-            query: The user's search query string.
-            top_k: Maximum number of results to return.
-            min_score: Minimum relevance threshold for returning results.
-
-        Returns:
-            List of SearchResult objects sorted by descending relevance score.
-            Returns an empty list if query is empty, articles collection is empty,
-            or no articles score above min_score.
-        """
-        # Handle empty collection or empty query gracefully
-        if not self.articles or not query or not query.strip():
+        """Search indexed chunks using hybrid (BM25 + vector), bm25, or vector mode."""
+        if not self.chunks or not query or not query.strip():
             return []
 
         query_tokens = query_terms(query)
         if not query_tokens:
             return []
 
-        doc_count = len(self.articles)
-        if doc_count == 0 or self._avg_doc_length == 0.0:
+        active_mode = (mode or self.search_mode).lower()
+        if active_mode not in ("hybrid", "bm25", "vector"):
+            active_mode = "hybrid"
+
+        chunk_count = len(self.chunks)
+        if chunk_count == 0 or self._avg_doc_length == 0.0:
             return []
 
         query_term_set = set(query_tokens)
-        minimum_matched_terms = max(1, math.ceil(len(query_term_set) * 0.5))
-        scores = [0.0] * doc_count
+        minimum_matched_terms = max(1, math.ceil(len(query_term_set) * 0.6))
+        required_specific = query_term_set.intersection(HIGH_SPECIFICITY_TERMS)
+        scores_bm25_needed = True
 
-        for term in query_term_set:
-            idf = self._compute_idf(term)
-            if idf <= 0.0:
-                continue
-
-            for idx in range(doc_count):
-                tf = self._doc_term_freqs[idx].get(term, 0.0)
-                if tf <= 0.0:
+        # 1. BM25 lexical scoring over chunks
+        bm25_scores = [0.0] * chunk_count
+        if active_mode in ("hybrid", "bm25"):
+            for term in query_term_set:
+                idf = self._compute_idf(term)
+                if idf <= 0.0:
                     continue
+                for idx in range(chunk_count):
+                    tf = self._doc_term_freqs[idx].get(term, 0.0)
+                    if tf <= 0.0:
+                        continue
+                    doc_len = self._doc_lengths[idx]
+                    numerator = tf * (self.k1 + 1.0)
+                    denominator = tf + self.k1 * (1.0 - self.b + self.b * (doc_len / self._avg_doc_length))
+                    bm25_scores[idx] += idf * (numerator / denominator)
 
-                doc_len = self._doc_lengths[idx]
-                numerator = tf * (self.k1 + 1.0)
-                denominator = tf + self.k1 * (1.0 - self.b + self.b * (doc_len / self._avg_doc_length))
+        # 2. Vector similarity scoring over persistent chunk embeddings
+        vector_scores: Dict[int, float] = {}
+        if active_mode in ("hybrid", "vector"):
+            candidate_k = max(top_k * 8, 24)
+            for chunk_id, sim in self.vector_store.search(query, top_k=candidate_k):
+                idx = self._chunk_idx_by_id.get(chunk_id)
+                if idx is not None:
+                    vector_scores[idx] = sim
 
-                scores[idx] += idf * (numerator / denominator)
+        # 3. Rank lists for Reciprocal Rank Fusion (RRF)
+        bm25_ranked = [
+            idx for idx, sc in sorted(enumerate(bm25_scores), key=lambda pair: pair[1], reverse=True) if sc > 0.0
+        ]
+        bm25_rank_pos = {idx: rank for rank, idx in enumerate(bm25_ranked[: max(top_k * 8, 24)], start=1)}
+        vec_ranked = sorted(vector_scores.keys(), key=lambda idx: vector_scores[idx], reverse=True)
+        vec_rank_pos = {idx: rank for rank, idx in enumerate(vec_ranked, start=1)}
 
-        # Filter and rank matches
-        ranked_results: List[SearchResult] = []
-        for idx, score in enumerate(scores):
+        max_bm25 = max(bm25_scores) if bm25_scores else 0.0
+        candidate_indices = set(bm25_rank_pos) | set(vec_rank_pos)
+        if not candidate_indices:
+            return []
+
+        best_by_article: Dict[str, SearchResult] = {}
+        rrf_k = 60.0
+
+        for idx in candidate_indices:
+            chunk = self.chunks[idx]
+            bm25 = bm25_scores[idx]
+            vec_sim = vector_scores.get(idx, 0.0)
+
             matched_terms = query_term_set.intersection(self._doc_term_freqs[idx])
             query_coverage = len(matched_terms) / len(query_term_set)
-            if score > min_score and len(matched_terms) >= minimum_matched_terms:
-                article = self.articles[idx]
-                snippet = extract_relevant_snippet(
-                    text=article.text,
-                    query_tokens=query_term_set,
-                    max_chars=220,
-                )
-                ranked_results.append(
-                    SearchResult(
-                        title=article.title,
-                        url=article.url,
-                        snippet=snippet,
-                        score=score,
-                        article=article,
-                        visual_evidence=collect_visual_evidence(article, query_term_set),
-                        matched_terms=sorted(matched_terms),
-                        query_coverage=query_coverage,
-                    )
-                )
 
-        # Sort descending by score
-        ranked_results.sort(key=lambda r: r.score, reverse=True)
+            # Relevance gating to prevent unrelated citations
+            title_tokens_set = set(tokenize(chunk.title, remove_stopwords=True))
+            specific_missing = any(req not in self._doc_term_freqs[idx] for req in required_specific)
+            single_token_weak_dump = (
+                len(query_term_set) == 1
+                and vec_sim <= 0.0
+                and len(chunk.text) > 1200
+                and not any(t in title_tokens_set for t in query_term_set)
+            )
+            lexical_ok = (
+                (not specific_missing)
+                and (not single_token_weak_dump)
+                and bm25 > min_score
+                and len(matched_terms) >= minimum_matched_terms
+            )
+            semantic_ok = (
+                (not specific_missing)
+                and (not single_token_weak_dump)
+                and vec_sim >= 0.48
+                and (len(matched_terms) >= 1 or len(query_term_set) == 1)
+            )
+
+            if active_mode == "bm25":
+                if not lexical_ok:
+                    continue
+                combined_score = bm25
+            elif active_mode == "vector":
+                if vec_sim < 0.42 or not matched_terms:
+                    continue
+                combined_score = vec_sim
+            else:
+                if not (lexical_ok or semantic_ok):
+                    continue
+                norm_bm25 = (bm25 / max_bm25) if max_bm25 > 0.0 else 0.0
+                rrf = 0.0
+                if idx in bm25_rank_pos:
+                    rrf += 1.0 / (rrf_k + bm25_rank_pos[idx])
+                if idx in vec_rank_pos:
+                    rrf += 1.0 / (rrf_k + vec_rank_pos[idx])
+                # Blend normalized BM25, semantic cosine similarity, and RRF consensus;
+                # scale up so score remains intuitive (>0) while preserving hybrid ordering.
+                combined_score = (0.55 * norm_bm25 + 0.30 * vec_sim + 0.15 * (rrf * 30.0)) * 10.0
+                if bm25 > 0.0:
+                    combined_score += bm25 * 0.25
+
+            if combined_score <= min_score:
+                continue
+
+            parent_url = str(chunk.metadata.get("parent_url") or chunk.url)
+            parent_article = self._article_by_url.get(parent_url) or chunk
+            chunk_id = str(chunk.metadata.get("chunk_id") or f"{parent_url}#chunk-{idx}")
+            chunk_index = int(chunk.metadata.get("chunk_index", 0))
+            heading = str(chunk.metadata.get("heading") or parent_article.title)
+
+            snippet = extract_relevant_snippet(
+                text=chunk.text,
+                query_tokens=query_term_set,
+                max_chars=220,
+            )
+
+            candidate = SearchResult(
+                title=parent_article.title,
+                url=parent_article.url,
+                snippet=snippet,
+                score=combined_score,
+                article=parent_article,
+                visual_evidence=collect_visual_evidence(parent_article, query_term_set),
+                matched_terms=sorted(matched_terms),
+                query_coverage=query_coverage,
+                bm25_score=bm25,
+                vector_score=vec_sim,
+                hybrid_score=combined_score,
+                retrieval_mode=active_mode,
+                chunk_id=chunk_id,
+                chunk_index=chunk_index,
+                heading=heading,
+            )
+
+            dedupe_key = parent_url or f"idx:{idx}"
+            existing = best_by_article.get(dedupe_key)
+            if existing is None or candidate.score > existing.score:
+                best_by_article[dedupe_key] = candidate
+
+        ranked_results = sorted(best_by_article.values(), key=lambda r: r.score, reverse=True)
         return ranked_results[:top_k]
 
 
@@ -504,9 +585,9 @@ def build_cli_parser() -> argparse.ArgumentParser:
     """Build command-line parser for the retriever tool."""
     parser = argparse.ArgumentParser(
         description=(
-            "Knowledge Brain Retriever CLI (Task 1 Component 2)\n"
-            "Performs transparent, offline lexical search (BM25) over Brilliant Directories articles.\n"
-            "NOTE: Does not call Claude or any paid LLM API. Embeddings and generation will be added in future steps."
+            "Knowledge Brain Hybrid Retriever CLI\n"
+            "Performs hybrid search combining Okapi BM25 lexical scoring with persistent\n"
+            "semantic vector retrieval over chunked Brilliant Directories articles."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -539,6 +620,12 @@ def build_cli_parser() -> argparse.ArgumentParser:
         help="Maximum number of relevant results to return (default: 3).",
     )
     parser.add_argument(
+        "--mode",
+        choices=["hybrid", "bm25", "vector"],
+        default="hybrid",
+        help="Retrieval mode (default: hybrid).",
+    )
+    parser.add_argument(
         "--verbose",
         "-v",
         action="store_true",
@@ -548,14 +635,21 @@ def build_cli_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def format_search_results(query: str, results: List[SearchResult], total_articles: int) -> str:
+def format_search_results(
+    query: str,
+    results: List[SearchResult],
+    total_articles: int,
+    retrieval_mode: str = "hybrid",
+    embedding_backend: str = "local_semantic_projection",
+) -> str:
     """Format search results nicely for command-line display."""
     lines: List[str] = [
         "\n" + "=" * 65,
-        " KNOWLEDGE BRAIN RETRIEVER -- LOCAL LEXICAL SEARCH",
+        f" KNOWLEDGE BRAIN RETRIEVER -- {retrieval_mode.upper()} SEARCH",
         "=" * 65,
         f"Query:               \"{query}\"",
         f"Articles Indexed:    {total_articles}",
+        f"Embedding Backend:   {embedding_backend}",
         f"Matches Found:       {len(results)}",
         "-" * 65,
     ]
@@ -566,27 +660,24 @@ def format_search_results(query: str, results: List[SearchResult], total_article
     else:
         for rank, res in enumerate(results, start=1):
             lines.append(f"\n[Rank {rank}] {res.title}")
-            lines.append(f"  Relevance Score:  {res.score:.4f}")
+            lines.append(
+                f"  Score ({res.retrieval_mode}): {res.score:.4f} "
+                f"(bm25={res.bm25_score:.4f}, vector={res.vector_score:.4f})"
+            )
             lines.append(f"  Citation URL:     {res.url}")
+            if res.chunk_id:
+                lines.append(f"  Chunk Trace:      {res.chunk_id} (heading: {res.heading})")
             lines.append(f"  Relevant Snippet: {res.snippet}")
 
     lines.append("\n" + "-" * 65)
-    lines.append("[NOTE] This is an offline BM25 lexical retriever (Task 1 Component 2).")
-    lines.append("       Dense vector embeddings and Claude AI generation will be added next.")
+    lines.append(f"[NOTE] Retrieval mode: {retrieval_mode} (BM25 + persistent SQLite vector index: {embedding_backend}).")
     lines.append("=" * 65 + "\n")
 
     return "\n".join(lines)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    """CLI entry point for the retriever.
-
-    Args:
-        argv: Command line arguments list (uses sys.argv[1:] if None).
-
-    Returns:
-        Exit code (0 for success).
-    """
+    """CLI entry point for the retriever."""
     parser = build_cli_parser()
     args = parser.parse_args(argv)
 
@@ -597,7 +688,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         datefmt="%Y-%m-%d %H:%M:%S",
     )
 
-    # Determine query string from positional arguments or flag
     query_parts = args.query if args.query else []
     query_str = args.query_flag if args.query_flag else " ".join(query_parts)
 
@@ -607,20 +697,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("Please verify the path or run the ingestion crawler first:", file=sys.stderr)
         print("  python -m knowledge_brain.ingestion --limit 3 --output knowledge_brain/data/sample_articles.json\n", file=sys.stderr)
 
-    retriever = KnowledgeRetriever(articles_path=data_path)
+    retriever = KnowledgeRetriever(articles_path=data_path, search_mode=args.mode)
 
-    # If --query was provided (even if empty string) or stdin is not a TTY, don't block on interactive input
     if not query_str.strip():
         if args.query_flag is not None or not sys.stdin.isatty():
-            # Non-interactive or explicit empty query
-            print(format_search_results(query_str, [], len(retriever.articles)))
+            print(format_search_results(query_str, [], len(retriever.articles), args.mode, retriever.embedding_backend))
             return 0
 
-        # Interactive mode for interactive terminal sessions
         print("\n" + "=" * 65)
-        print(" KNOWLEDGE BRAIN RETRIEVER -- INTERACTIVE SEARCH")
+        print(" KNOWLEDGE BRAIN RETRIEVER -- INTERACTIVE HYBRID SEARCH")
         print("=" * 65)
-        print(f"Loaded {len(retriever.articles)} article(s) from {data_path}")
+        print(f"Loaded {len(retriever.articles)} article(s) / {len(retriever.chunks)} chunk(s) from {data_path}")
         print("Enter a search question/keyword (or 'exit' to quit):")
 
         try:
@@ -630,13 +717,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                     print("Exiting search.")
                     break
                 results = retriever.search(user_input, top_k=args.top_k)
-                print(format_search_results(user_input, results, len(retriever.articles)))
+                print(format_search_results(user_input, results, len(retriever.articles), args.mode, retriever.embedding_backend))
         except (KeyboardInterrupt, EOFError):
             print("\nSearch ended.")
         return 0
 
     results = retriever.search(query_str, top_k=args.top_k)
-    print(format_search_results(query_str, results, len(retriever.articles)))
+    print(format_search_results(query_str, results, len(retriever.articles), args.mode, retriever.embedding_backend))
     return 0
 
 

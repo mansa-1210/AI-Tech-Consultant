@@ -247,17 +247,65 @@ def parse_article_html(html_content: str, url: str = "") -> ArticleRecord:
     ):
         link_p.decompose()
 
-    # Keep image references with their nearby accessible description.  Alt text is
-    # intentionally labelled as source-provided, rather than treated as a vision fact.
+    # Keep image references with their nearby accessible description, caption,
+    # surrounding context, and explicit provenance. Alt text / HTML context are
+    # never labelled as vision-model output.
     images = []
     for image in article_container.find_all("img"):
         source = image.get("src") or image.get("data-src")
-        if source:
-            images.append({
-                "url": urljoin(url, source),
-                "alt_text": image.get("alt", "").strip(),
-                "description": image.get("alt", "").strip() or "Screenshot in this article; visual review required.",
-            })
+        if not source:
+            continue
+        resolved_url = urljoin(url, source)
+        alt_text = str(image.get("alt") or "").strip()
+        title_attr = str(image.get("title") or "").strip()
+
+        figcaption_text = ""
+        figure_parent = image.find_parent("figure")
+        if figure_parent is not None:
+            figcaption = figure_parent.find("figcaption")
+            if figcaption is not None:
+                figcaption_text = clean_extracted_text(figcaption.get_text(" ", strip=True))
+
+        nearby_context = ""
+        parent_block = image.find_parent(["p", "li", "div", "figure"])
+        if parent_block is not None:
+            nearby_context = clean_extracted_text(parent_block.get_text(" ", strip=True))
+            if not nearby_context:
+                prev_block = parent_block.find_previous(["p", "h2", "h3", "h4", "li"])
+                if prev_block is not None:
+                    nearby_context = clean_extracted_text(prev_block.get_text(" ", strip=True))
+        if len(nearby_context) > 220:
+            nearby_context = nearby_context[:217].rstrip() + "..."
+
+        lower_url = resolved_url.lower()
+        is_screenshot = (
+            any(ext in lower_url for ext in (".png", ".jpg", ".jpeg", ".webp", ".gif"))
+            and not any(skip in lower_url for skip in ("icon", "avatar", "logo", "emoji", "badge"))
+        )
+
+        if alt_text:
+            description = alt_text
+            provenance = "source_alt_text"
+        elif figcaption_text:
+            description = figcaption_text
+            provenance = "html_figcaption"
+        elif title_attr:
+            description = title_attr
+            provenance = "html_title_attr"
+        else:
+            description = "Screenshot in this article; visual review required."
+            provenance = "unverified_screenshot"
+
+        images.append({
+            "url": resolved_url,
+            "alt_text": alt_text,
+            "title_attr": title_attr,
+            "figcaption": figcaption_text,
+            "nearby_context": nearby_context,
+            "is_screenshot": is_screenshot,
+            "provenance": provenance,
+            "description": description,
+        })
 
     raw_text = article_container.get_text(separator="\n", strip=True)
     clean_text = clean_extracted_text(raw_text)

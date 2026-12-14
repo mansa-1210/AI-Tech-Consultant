@@ -151,6 +151,11 @@ def create_app(
             if hasattr(active_retriever, "articles") and active_retriever.articles is not None
             else 0
         )
+        chunks_count = (
+            len(active_retriever.chunks)
+            if hasattr(active_retriever, "chunks") and active_retriever.chunks is not None
+            else loaded_count
+        )
 
         return (
             jsonify({
@@ -161,6 +166,10 @@ def create_app(
                     DEFAULT_MOCK_MODEL if active_answerer.use_mock else active_answerer.model
                 ),
                 "articles_loaded": loaded_count,
+                "chunks_indexed": chunks_count,
+                "retrieval_mode": getattr(active_retriever, "search_mode", "hybrid"),
+                "embedding_backend": getattr(active_retriever, "embedding_backend", "unknown"),
+                "vectors_persisted": bool(getattr(active_retriever, "vectors_persisted", False)),
             }),
             200,
         )
@@ -285,6 +294,11 @@ def create_app(
                 "model": result.model,
                 "is_mock": result.is_mock,
                 "visual_evidence": result.visual_evidence,
+                "retrieval_mode": getattr(active_retriever, "search_mode", result.retrieval_mode),
+                "embedding_backend": getattr(active_retriever, "embedding_backend", "unknown"),
+                "retrieved_chunks": result.retrieved_chunks,
+                "input_tokens": result.input_tokens,
+                "output_tokens": result.output_tokens,
             }
             return jsonify(response_data), 200
 
@@ -314,6 +328,12 @@ def create_app(
                 }),
                 500,
             )
+
+    @app.route("/escalations", methods=["GET"])
+    def list_escalations() -> tuple[Response, int]:
+        """List persisted human-expert escalation items."""
+        path = Path(app.config["ESCALATIONS_PATH"])
+        return jsonify(_load_escalations(path)), 200
 
     @app.route("/escalations", methods=["POST"])
     def create_escalation() -> tuple[Response, int]:

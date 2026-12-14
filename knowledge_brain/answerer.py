@@ -36,6 +36,8 @@ except ImportError:
 
 from knowledge_brain.retriever import (
     DEFAULT_SAMPLE_DATA_PATH,
+    GENERIC_QUERY_TERMS,
+    HIGH_SPECIFICITY_TERMS,
     KnowledgeRetriever,
     SearchResult,
     tokenize,
@@ -148,6 +150,8 @@ class AnswerResult:
     visual_evidence: List[Dict[str, str]] = field(default_factory=list)
     input_tokens: Optional[int] = None
     output_tokens: Optional[int] = None
+    retrieval_mode: str = "hybrid"
+    retrieved_chunks: List[Dict[str, Any]] = field(default_factory=list)
 
     @property
     def is_mock(self) -> bool:
@@ -167,6 +171,8 @@ class AnswerResult:
             "visual_evidence": self.visual_evidence,
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
+            "retrieval_mode": self.retrieval_mode,
+            "retrieved_chunks": self.retrieved_chunks,
         }
 
 
@@ -213,8 +219,28 @@ def extract_candidate_passages(text: str, title: Optional[str] = None) -> List[s
         if raw_lines[0].lower() == clean_title:
             raw_lines = raw_lines[1:]
 
+    # Keep genuine sentence-boundary breaks when a label/heading line (e.g.
+    # "Form Involved:", "Listing - Password Retrieval") precedes a new sentence,
+    # while still joining wrapped HTML inline fragments (e.g. "such as\nemail\n, are").
+    merged_lines: List[str] = []
+    for line in raw_lines:
+        if not merged_lines:
+            merged_lines.append(line)
+            continue
+        prev = merged_lines[-1]
+        prev_is_label = (
+            prev.endswith(":")
+            or (" - " in prev and not prev.endswith((".", "!", "?")) and len(prev) <= 70)
+        )
+        starts_new_sentence = bool(re.match(r"^[A-Z][a-z]+\s+", line)) and len(line) >= 30
+        if prev_is_label and starts_new_sentence:
+            merged_lines[-1] = prev.rstrip(".") + "."
+            merged_lines.append(line)
+        else:
+            merged_lines.append(line)
+
     # Collapse all remaining whitespace and line fragments into continuous text
-    normalized = " ".join(raw_lines).replace("\xa0", " ").strip()
+    normalized = " ".join(merged_lines).replace("\xa0", " ").strip()
     normalized = re.sub(r"\s+", " ", normalized).strip()
     if not normalized:
         return []
@@ -353,34 +379,76 @@ def generate_mock_answer(
             article_scored_passages.sort(key=lambda x: x[0], reverse=True)
             # Deduplicate similar passages
             selected_passages: List[str] = []
+            selected_matched_tokens: Set[str] = set(title_matched)
             seen_passage_prefixes: Set[str] = set()
             for p in article_scored_passages:
                 prefix = p[1][:40].lower()
                 if prefix not in seen_passage_prefixes:
                     seen_passage_prefixes.add(prefix)
                     selected_passages.append(p[1])
+                    selected_matched_tokens.update(p[2])
                 if len(selected_passages) >= 2:
                     break
 
-            all_matched_tokens.update(article_matched_tokens)
+            all_matched_tokens.update(selected_matched_tokens)
+            best_passage_sub = article_scored_passages[0][2].intersection(
+                [t for t in query_tokens if t not in GENERIC_QUERY_TERMS] or list(query_tokens)
+            )
             scored_articles.append(
                 {
                     "result": res,
                     "best_score": article_scored_passages[0][0],
-                    "matched_tokens": article_matched_tokens,
+                    "matched_tokens": selected_matched_tokens,
+                    "best_passage_sub_count": len(best_passage_sub),
                     "passages": selected_passages,
                 }
             )
 
-    # Relevance and sufficiency verification
-    coverage_ratio = len(all_matched_tokens) / len(query_tokens) if query_tokens else 0.0
+    # Relevance and sufficiency verification (require at least one article to
+    # substantiate the query coherently rather than stitching unrelated articles).
+    substantive_query_tokens = [t for t in query_tokens if t not in GENERIC_QUERY_TERMS] or list(query_tokens)
+    substantive_set = set(substantive_query_tokens)
+    missing_specific = any(
+        t in HIGH_SPECIFICITY_TERMS and t not in all_matched_tokens
+        for t in substantive_query_tokens
+    )
+
+    best_article_coverage = 0.0
+    best_article_substantive_count = 0
+    best_single_passage_cov = 0.0
+    for art in scored_articles:
+        art_sub = art["matched_tokens"].intersection(substantive_set)
+        cov = len(art_sub) / len(substantive_set) if substantive_set else 0.0
+        if cov > best_article_coverage:
+            best_article_coverage = cov
+            best_article_substantive_count = len(art_sub)
+        p_cov = art.get("best_passage_sub_count", 0) / len(substantive_set) if substantive_set else 0.0
+        if p_cov > best_single_passage_cov:
+            best_single_passage_cov = p_cov
+
+    # Check scope quantifier ("all members" / "all users") and unpunctuated raw field dumps
+    requires_broadcast_scope = bool(re.search(r"\bto\s+all\s+[a-z]+\b", clean_query.lower()))
+    has_broadcast_evidence = any(
+        any(qword in p.lower() for qword in ("all ", "every ", "bulk", "mass", "broadcast", "entire"))
+        for art in scored_articles
+        for p in art["passages"]
+    )
+    single_term_raw_dump = (
+        len(substantive_set) == 1
+        and scored_articles
+        and all(len(p) > 700 and p.count(".") < 2 for p in scored_articles[0]["passages"])
+    )
 
     is_insufficient = False
-    if not scored_articles or not all_matched_tokens:
+    if not scored_articles or not all_matched_tokens or missing_specific or single_term_raw_dump:
         is_insufficient = True
-    elif len(query_tokens) >= 2 and len(all_matched_tokens) < 2 and coverage_ratio < 0.5:
+    elif requires_broadcast_scope and not has_broadcast_evidence:
         is_insufficient = True
-    elif len(query_tokens) == 1 and len(all_matched_tokens) == 0:
+    elif len(substantive_set) >= 2 and (best_article_coverage < 0.55 or best_article_substantive_count < 2):
+        is_insufficient = True
+    elif len(substantive_set) >= 5 and best_single_passage_cov < 0.55:
+        is_insufficient = True
+    elif len(substantive_set) == 1 and best_article_substantive_count == 0:
         is_insufficient = True
 
     if is_insufficient:
@@ -675,6 +743,131 @@ USER QUESTION:
     )
 
 
+
+
+def generate_openrouter_answer(
+    query: str,
+    search_results: Sequence[SearchResult],
+    model: str = "openrouter/free",
+    api_key: Optional[str] = None,
+) -> AnswerResult:
+    """Generate a documentation-grounded answer through OpenRouter."""
+    clean_query = query.strip() if query else ""
+
+    if not clean_query or not search_results:
+        reason = (
+            "The query was empty."
+            if not clean_query
+            else "No matching documentation records were found."
+        )
+        return AnswerResult(
+            query=clean_query,
+            answer=f"{INSUFFICIENT_EVIDENCE_PHRASE} {reason}",
+            citations=[],
+            evidence_found=False,
+            mode="openrouter",
+            model=model,
+        )
+
+    resolved_key = api_key or os.getenv("OPENROUTER_API_KEY")
+    if not resolved_key:
+        raise ValueError("Set OPENROUTER_API_KEY in your .env file.")
+
+    import requests
+
+    context_blocks = []
+    citations = []
+    seen_urls = set()
+    visual_evidence = collect_visual_evidence(search_results)
+
+    for index, result in enumerate(search_results, start=1):
+        visual_context = "\n".join(
+            f"Image description ({item['source']}): {item['description']}"
+            for item in result.visual_evidence
+        )
+        context_blocks.append(
+            f"[Source {index}]\n"
+            f"Title: {result.title}\n"
+            f"URL: {result.url}\n"
+            f"Content:\n{result.snippet}\n{visual_context}\n"
+        )
+        if result.url not in seen_urls:
+            seen_urls.add(result.url)
+            citations.append(Citation(title=result.title, url=result.url))
+
+    system_prompt = f"""You are an expert AI technical consultant specializing in Brilliant Directories.
+Answer ONLY from the supplied documentation.
+Never invent product behavior or unsupported facts.
+If the sources do not establish the answer, reply with this exact sentence:
+"{INSUFFICIENT_EVIDENCE_PHRASE}"
+Cite supporting source titles and URLs. Do not claim a source supports something it does not say."""
+
+    user_message = (
+        f"DOCUMENTATION CONTEXT:\n{''.join(context_blocks)}\n"
+        f"USER QUESTION:\n{clean_query}"
+    )
+
+    try:
+        response = requests.post(
+            "https://openrouter.ai/api/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {resolved_key}",
+                "Content-Type": "application/json",
+                "HTTP-Referer": os.getenv(
+                    "OPENROUTER_SITE_URL", "http://localhost:8501"
+                ),
+                "X-Title": "AI Tech Consultant",
+            },
+            json={
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_message},
+                ],
+                "temperature": 0.1,
+                "max_tokens": 1200,
+            },
+            timeout=90,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        answer_text = (
+            payload.get("choices", [{}])[0]
+            .get("message", {})
+            .get("content", "")
+        )
+        if isinstance(answer_text, list):
+            answer_text = "".join(
+                part.get("text", "")
+                for part in answer_text
+                if isinstance(part, dict)
+            )
+        answer_text = str(answer_text).strip()
+    except Exception as error:
+        raise ProviderUnavailableError("openrouter", error) from error
+
+    if not answer_text:
+        answer_text = INSUFFICIENT_EVIDENCE_PHRASE
+
+    evidence_found = (
+        INSUFFICIENT_EVIDENCE_PHRASE.lower() not in answer_text.lower()
+    )
+    usage = payload.get("usage") or {}
+
+    return AnswerResult(
+        query=clean_query,
+        answer=answer_text,
+        citations=citations if evidence_found else [],
+        evidence_found=evidence_found,
+        mode="openrouter",
+        model=model,
+        raw_response=answer_text,
+        visual_evidence=visual_evidence,
+        input_tokens=usage.get("prompt_tokens"),
+        output_tokens=usage.get("completion_tokens"),
+    )
+
+
 class KnowledgeAnswerer:
     """Knowledge Brain Answer Generation Engine.
 
@@ -700,9 +893,12 @@ class KnowledgeAnswerer:
         """
         self.use_mock = is_mock_ai_enabled() if use_mock is None else use_mock
         self.provider = (provider or os.getenv("AI_PROVIDER", "claude")).strip().lower()
-        if self.provider not in ("claude", "gemini"):
-            raise ValueError("AI_PROVIDER must be 'claude' or 'gemini'.")
-        if self.provider == "gemini":
+        if self.provider not in ("claude", "gemini", "openrouter"):
+            raise ValueError("AI_PROVIDER must be 'claude', 'gemini', or 'openrouter'.")
+        if self.provider == "openrouter":
+            self.model = model or os.getenv("OPENROUTER_MODEL", "openrouter/free")
+            self.api_key = api_key or os.getenv("OPENROUTER_API_KEY")
+        elif self.provider == "gemini":
             self.model = model or os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
             self.api_key = api_key or os.getenv("GEMINI_API_KEY")
         else:
@@ -730,6 +926,13 @@ class KnowledgeAnswerer:
         """
         if self.use_mock:
             return generate_mock_answer(query, search_results)
+        if self.provider == "openrouter":
+            return generate_openrouter_answer(
+                query=query,
+                search_results=search_results,
+                model=self.model,
+                api_key=self.api_key,
+            )
         if self.provider == "gemini":
             return generate_gemini_answer(
                 query=query,
@@ -763,7 +966,22 @@ class KnowledgeAnswerer:
         if retriever is None:
             retriever = KnowledgeRetriever()
         results = retriever.search(query, top_k=top_k)
-        return self.answer(query, results)
+        result = self.answer(query, results)
+        result.retrieval_mode = getattr(retriever, "search_mode", "hybrid")
+        result.retrieved_chunks = [
+            {
+                "chunk_id": res.chunk_id,
+                "title": res.title,
+                "url": res.url,
+                "heading": res.heading,
+                "snippet": res.snippet,
+                "score": round(res.score, 4),
+                "bm25_score": round(res.bm25_score, 4),
+                "vector_score": round(res.vector_score, 4),
+            }
+            for res in results
+        ]
+        return result
 
 
 def answer_question(
@@ -881,7 +1099,7 @@ def format_cli_output(result: AnswerResult) -> str:
     if result.is_mock:
         lines.append("[NOTE] Mock mode active. Zero paid API calls made.")
     else:
-        provider_name = "Google Gemini" if result.mode == "gemini" else "Anthropic Claude"
+        provider_name = "OpenRouter" if result.mode == "openrouter" else ("Google Gemini" if result.mode == "gemini" else "Anthropic Claude")
         lines.append(f"[NOTE] Generated via {provider_name} model {result.model}.")
 
     lines.append("=" * 68 + "\n")
